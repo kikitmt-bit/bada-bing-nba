@@ -1,0 +1,19 @@
+# Tests de Nocturne (faux ESPN, vrai navigateur) à chaque envoi qui touche le site.
+name: Tests Nocturne
+on:
+  push:
+    paths: ["docs/**", "tests/nocturne.js", ".github/workflows/tests-nocturne.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --no-save playwright && npx playwright install --with-deps chromium
+      - run: POLICES=1 node tests/nocturne.js

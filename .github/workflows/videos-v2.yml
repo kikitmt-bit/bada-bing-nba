@@ -24,12 +24,13 @@ jobs:
         run: |
           mkdir -p databr/v2
           python scripts/v2_videos.py databr/v2/videos.json
+          python scripts/stars.py databr/v2   # les stars et leur moyenne (info clé « Grosse absence »)
       - name: Pousser sur la branche data
         run: |
           cd databr
           git config user.name "robot-videos"
           git config user.email "actions@github.com"
-          git add v2/videos.json
+          git add v2/videos.json v2/stars.json
           git diff --cached --quiet && echo "rien de neuf" && exit 0
           git commit -m "vidéos v2 : mise à jour automatique"
           git push

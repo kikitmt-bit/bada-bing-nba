@@ -6,8 +6,9 @@
 name: Réveil du site
 
 on:
-  schedule:
-    - cron: "37 * * * *"     # toutes les heures (à la 37e minute)
+  # 22/12/2026 : réveil automatique ARRÊTÉ, l'ancien site Streamlit est remplacé par Nocturne. Pour le remettre :
+  # schedule:
+  #   - cron: "37 * * * *"     # toutes les heures (à la 37e minute)
   workflow_dispatch:           # bouton « Run workflow » pour le lancer à la main (test)
 
 jobs:

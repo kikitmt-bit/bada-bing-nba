@@ -5673,6 +5673,7 @@ def admin_page(zone):
 def main():
     st.set_page_config(page_title="Bada Bing NBA", page_icon="🏀", layout="wide")
     st.markdown(CSS + PAGES_CSS + PLAYERS_CSS + BRIEF_CSS, unsafe_allow_html=True)
+    st.info("🌙 Le site a déménagé : **[ouvrir Nocturne](https://kikitmt-bit.github.io/bada-bing-nba/)**. Cette ancienne version n'est plus mise à jour.")
     go_cmd = st.session_state.get("go_to")
     st.session_state.go_to = ""
     with st.container(key="gobox"):  # champ caché des liens internes (voir `link`)

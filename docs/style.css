@@ -11,7 +11,7 @@
   --panel2:#111427;       /* plaques claires */
   --ink:#eef0f7;
   --ink2:#a3a8c3;
-  --ink3:#5d6280;
+  --ink3:#7b81a3; /* 22/12 : était #5d6280, trop sombre pour les petits textes */
   --line:rgba(255,255,255,.08);
   --amber:#ffb02e;        /* LED d'arène */
   --moon:#f3c552;         /* or de la marque */
@@ -1703,7 +1703,7 @@ body.vidon>*:not(#vidovl) *,body.vidon>*:not(#vidovl)::after{animation-play-stat
 .ess{padding:0}
 .ess .mvpw .mvp,.ess .mvpw .perfs{padding-top:0;padding-bottom:0}
 @media (max-width:900px){ .ess .mvpw{row-gap:18px} }
-.sky.one + .sect{margin-top:21px}
+.sky.one + .sect,.sky.one + #livestrip:empty + .sect,.sky.one + #livestrip .sect{margin-top:21px}
 
 /* ---------- la NBA Cup (28/11) ---------- */
 .tab[hidden]{display:none !important}
@@ -1825,3 +1825,19 @@ body.vidon>*:not(#vidovl) *,body.vidon>*:not(#vidovl)::after{animation-play-stat
 .frt .frs b:first-child{margin-left:0}
 /* NBA Cup : « Ouest » / « Est » alignés sur le texte des plaques (« Quart de finale ») */
 .cbt{padding-left:10px}
+/* 22/12 : fiche du match sur téléphone, noms d'équipe en entier (« HA… » avant) et croix qui ne recouvre plus le logo */
+@media (max-width:700px){
+  .fiche .fh{padding:46px 8px 16px}
+  .fiche .fgrid{grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:6px}
+  .fiche .fmid{padding:9px 6px}
+  .fiche .fmid .leds{gap:5px}
+  .fiche .fmid .led{min-width:calc(3ch + 10px);height:42px;font-size:27px;padding:0 4px}
+  .fiche .fteam b{font-size:clamp(13px,4vw,18px);padding:2px 4px;letter-spacing:0}
+  .fiche .fteam small{max-width:100%;white-space:normal;line-height:1.25}
+}
+/* 22/12 : un match en direct dans « En ce moment » */
+.nxm small.on{color:var(--live,#ff4d4d)}
+#livestrip:not(:empty){margin-bottom:-14px}
+/* 22/12 : téléphone, une tuile ne dépasse plus de l'écran quand une de ses lignes est longue */
+@media (max-width:700px){ .bugs{grid-template-columns:minmax(0,1fr)} }
+.bug,.bug-in{min-width:0}

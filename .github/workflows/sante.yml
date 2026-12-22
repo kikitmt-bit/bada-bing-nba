@@ -1,0 +1,31 @@
+# Contrôle quotidien de Nocturne : si quelque chose est en panne, un ticket s'ouvre (GitHub envoie un e-mail) ; il se referme
+# tout seul quand tout remarche.
+name: Santé du site
+on:
+  schedule:
+    - cron: "17 13 * * *"   # l'après-midi à Paris, quand le téléphone a fini la nuit
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  sante:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: data
+          path: databr
+      - run: python scripts/sante.py databr/v2 pannes.txt
+      - name: Ouvrir, mettre à jour ou refermer le ticket
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITRE: "Nocturne : quelque chose ne marche plus"
+        run: |
+          n=$(gh issue list --state open --author "app/github-actions" --json number,title --jq ".[] | select(.title == \"$TITRE\") | .number" | head -1)
+          if [ -s pannes.txt ]; then
+            if [ -n "$n" ]; then gh issue edit "$n" --body-file pannes.txt; else gh issue create --title "$TITRE" --body-file pannes.txt; fi
+          elif [ -n "$n" ]; then
+            gh issue close "$n" --comment "Tout remarche."
+          fi

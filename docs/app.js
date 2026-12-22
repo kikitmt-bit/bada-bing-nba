@@ -73,10 +73,38 @@ function nyKey(date) { // AAAAMMJJ à New York
   return new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" })
     .format(date).replaceAll("-", "");
 }
-function defaultNight() { // la DERNIÈRE NUIT JOUÉE (ou en cours) : on recule de 18 h à New York, donc on passe à la nuit
-  // suivante à 18 h (heure de NY, minuit à Paris), juste avant les premiers matchs (21/11, demande de Kiki : avant, à 8 h NY
-  // soit 14 h à Paris, le site affichait déjà la nuit à venir, pas encore jouée)
-  return nyKey(new Date(Date.now() - 18 * 3600e3));
+const baseNight = () => nyKey(new Date(Date.now() - 18 * 3600e3)); // on recule de 18 h à New York : la nuit change à minuit à Paris,
+// juste avant les premiers matchs (21/11, demande de Kiki)
+let LAST = null; // { base, key } : la vraie dernière nuit jouée, quand la nuit « du calendrier » n'a aucun match (24 décembre, All-Star…)
+function defaultNight() { const b = baseNight(); return LAST && LAST.base === b ? LAST.key : b; }
+const NOGAME = new Set(); // nuits sans match déjà rencontrées : sautées par la frise et « la nuit prochaine »
+/* 22/12 : le jour de Noël, le site restait sur la nuit du 24 (vide) alors que les matchs commencent à 18 h à Paris.
+   Nuit vide → la nuit d'aujourd'hui si un match a commencé, sinon la dernière nuit qui a eu des matchs. */
+async function resolveNight() {
+  const base = baseNight(), today = nyKey(new Date());
+  if (LAST && LAST.base === base && LAST.key === base) return;
+  let key = base;
+  try {
+    if (!(await scoreboard(base)).length) {
+      if (today !== base && (await scoreboard(today)).some(g => g.state !== "pre")) key = today;
+      else for (let k = 1; k <= 12 && key === base; k += 4) {
+        const ks = [k, k + 1, k + 2, k + 3].map(n => addDays(base, -n));
+        const L = await Promise.all(ks.map(x => scoreboard(x).catch(() => [])));
+        const f = L.findIndex(g => g.length); if (f >= 0) key = ks[f];
+      }
+    }
+  } catch (e) { return; /* ESPN muet : la nuit du calendrier */ }
+  LAST = { base, key };
+}
+async function nextNight() { // la prochaine nuit qui a des matchs, après la dernière jouée
+  const d = defaultNight();
+  for (let n = 1; n <= 10; n++) { const k = addDays(d, n); if ((await scoreboard(k)).length) return k; }
+  return null;
+}
+function stepNight(key, dir) { // la nuit d'avant / d'après, en sautant celles qu'on sait vides
+  let k = addDays(key, dir);
+  for (let n = 0; n < 12 && NOGAME.has(k); n++) k = addDays(k, dir);
+  return NOGAME.has(k) ? addDays(key, dir) : k;
 }
 function keyDate(key) { // midi UTC ce jour-là (stable quel que soit le fuseau)
   return new Date(Date.UTC(+key.slice(0, 4), +key.slice(4, 6) - 1, +key.slice(6, 8), 12));
@@ -107,11 +135,13 @@ function hourLocal(date) {
 }
 
 /* ---------- état ---------- */
+const KNOWN = new Set(); // tous les matchs révélés pendant la visite (state.revealed, lui, repart à zéro à chaque changement de nuit)
+class Revealed extends Set { add(id) { KNOWN.add(id); return super.add(id); } }
 const state = {
   vue: "nuit",
   night: null,          // clé AAAAMMJJ affichée
   games: [],
-  revealed: new Set(),  // ids révélés (jamais gardé d'une visite à l'autre : c'est voulu)
+  revealed: new Revealed(),  // ids révélés (jamais gardé d'une visite à l'autre : c'est voulu)
   timer: null,
   lastLoad: 0,
   tok: 0,               // jeton de la dernière page demandée
@@ -166,12 +196,20 @@ function normEvent(ev) {
   return g;
 }
 function pairColors(g) { if (g.teams.away && g.teams.home) g.teams.away.color = vsColor(g.teams.away.id, g.teams.home.id); return g; }
-async function scoreboard(key) {
+const SBM = new Map(); // même nuit demandée plusieurs fois de suite : une seule requête (20 s)
+function scoreboard(key) {
+  const c = SBM.get(key);
+  if (c && Date.now() - c.t < 20e3) return c.p;
+  const p = scoreboardNow(key).then(games => { NOGAME[games.length ? "delete" : "add"](key); return games; });
+  SBM.set(key, { t: Date.now(), p }); p.catch(() => SBM.delete(key));
+  return p;
+}
+async function scoreboardNow(key) {
   if (DEMO) return (await window.DEMO.scoreboard(key)).map(pairColors);
   const url = API + "scoreboard?dates=" + key;
   try {
     const j = await fetchJSON(url);
-    const games = (j.events || []).map(normEvent).sort((a, b) => a.date - b.date);
+    const games = (j.events || []).map(normEvent).filter(g => TEAMS[(g.teams.away || {}).id] || TEAMS[(g.teams.home || {}).id]).sort((a, b) => a.date - b.date);
     // copie de secours : si ESPN retombe, on garde la dernière liste reçue
     store.set("sb_" + key, { t: Date.now(), games: games.map(g => ({ ...g, date: g.date.toISOString() })) });
     return games;
@@ -236,6 +274,33 @@ function normSummary(j) {
     }
   } catch (e) { /* pas de tirs */ }
   return out;
+}
+
+/* ---------- le sans-spoil des nuits à venir (22/12) : les bilans, rangs et séries d'ESPN comptent déjà la dernière nuit. On en
+   retire les résultats que le visiteur n'a pas encore révélés (sinon « Lakers : 8 victoires de suite » trahit leur match de la veille) */
+let HID = new Map(); // id d'équipe -> ses résultats encore cachés, du plus ancien au plus récent : [{ w: gagné ?, h: à domicile ? }]
+async function loadHidden() {
+  const m = new Map();
+  if (!settings.showAll && !state.allOpen) {
+    const today = nyKey(new Date()), keys = [];
+    for (let k = defaultNight(); k <= today && keys.length < 13; k = addDays(k, 1)) keys.push(k);
+    for (const games of await Promise.all(keys.map(k => scoreboard(k).catch(() => []))))
+      for (const g of games) {
+        if (g.state !== "post" || KNOWN.has(g.id) || g.cup === "final") continue; // la finale de la Coupe ne compte pas au classement
+        const aw = g.teams.away.score > g.teams.home.score;
+        for (const [t, w, h] of [[g.teams.away, aw, false], [g.teams.home, !aw, true]]) m.set(t.id, (m.get(t.id) || []).concat({ w, h }));
+      }
+  }
+  return (HID = m);
+}
+function sansCaches(t) { // une équipe d'un match à venir, avec ses bilans d'avant les résultats cachés
+  const L = HID.get(t.id); if (!L) return t;
+  const cut = (rec, l) => l.reduce((x, r) => moins(x, r.w), rec);
+  return { ...t, record: cut(t.record, L), recHome: cut(t.recHome, L.filter(r => r.h)), recRoad: cut(t.recRoad, L.filter(r => !r.h)) };
+}
+function serieAvant(st, id) { // la série avant les résultats cachés ; 0 = on ne sait pas
+  for (const r of [...(HID.get(id) || [])].reverse()) st = r.w ? Math.max(0, st - 1) : Math.min(0, st + 1);
+  return st;
 }
 
 /* ---------- note « à voir » (volontairement floue : ne jamais trahir le scénario) ---------- */
@@ -312,6 +377,11 @@ async function loadInjuries() {
   } catch (e) { INJ = INJ || {}; }
   return INJ;
 }
+let STARS = {}, STARP = null; // { "V. Wembanyama": { t: "SAS", p: 27.1 } }
+function loadStars() {
+  if (DEMO) return null;
+  return STARP || (STARP = fetchJSON(RAWDATA + "stars.json?t=" + Math.floor(Date.now() / 3600e3)).then(j => { STARS = j; }).catch(() => { STARP = null; }));
+}
 let AVANT = {}, AVKEY = null;
 async function loadAvant(key) {
   if (AVKEY === key || DEMO) return;
@@ -331,7 +401,7 @@ function avantMatch(g) { // les données d'avant-match de chaque équipe
   const A = g.teams.away, H = g.teams.home;
   if (g.state === "pre") {
     const inj = INJ || {};
-    return { a: { ...A, out: inj[A.id] || [] }, h: { ...H, out: inj[H.id] || [] } };
+    return { a: { ...sansCaches(A), out: inj[A.id] || [] }, h: { ...sansCaches(H), out: inj[H.id] || [] } };
   }
   const ph = AVANT[g.id];
   if (ph) return { a: { ...A, ...ph.a, name: A.name }, h: { ...H, ...ph.h, name: H.name } };
@@ -354,11 +424,13 @@ function keyFacts(g) {
   const add = (p, k, t, x) => { if (!kinds.has(k)) { kinds.add(k); F.push({ p, t, x }); } };
   // les absences de marque : la star ou le meilleur marqueur de l'équipe
   for (const t of [a, h]) {
-    const vips = [t.star, t.top && t.top.n].filter(Boolean);
-    for (const o of t.out || []) {
-      if (!vips.includes(o.n)) continue;
+    // ESPN retire les absents de ses meneurs (22/12 : « Grosse absence » n'était sortie qu'une fois en 231 matchs) : la moyenne des
+    // stars vient de v2/stars.json, tenu par le robot (scripts/stars.py)
+    const vip = o => [t.star, t.top && t.top.n].includes(o.n) ? 25 : STARS[o.n] && STARS[o.n].t === t.tri ? STARS[o.n].p : 0;
+    for (const o of [...(t.out || [])].sort((x, y) => vip(y) - vip(x))) {
+      const v = vip(o); if (v < 20) break;
       const what = o.ty ? ` · ${blessFr(o.ty)}` : "";
-      if (/^out$/i.test(o.st)) { F.push({ p: 10, t: "Grosse absence", x: `${o.n} (${t.tri}) forfait${what}` }); break; }
+      if (/^out$/i.test(o.st)) { F.push({ p: v >= 25 ? 10 : 8.5, t: "Grosse absence", x: `${o.n} (${t.tri}) forfait${what}` }); break; }
       if (/day|question|doubt|probable/i.test(o.st)) { F.push({ p: 7, t: "Incertain", x: `${o.n} (${t.tri}) incertain${what}` }); break; }
     }
   }
@@ -380,7 +452,8 @@ function keyFacts(g) {
   if (RIVAL.has([a.tri, h.tri].sort().join("-"))) add(6, "rival", "Rivalité", `${a.name} – ${h.name}, un classique de la NBA`);
   const pa = winpct(a.record), ph = winpct(h.record), n = Math.min(played(a.record), played(h.record));
   if (n >= 8 && pa >= .65 && ph >= .65) add(9, "niveau", "Choc au sommet", "Deux des meilleurs bilans de la ligue");
-  else if (n >= 6 && Math.abs(pa - ph) >= .35) add(6, "niveau", "Grand favori", `Victoire attendue : ${pa > ph ? a.name : h.name}`);
+  else if (g.state === "pre" && n >= 6 && Math.abs(pa - ph) >= .35) add( // jamais sur un match joué : avec « À fuir », ça donnait le vainqueur
+    6, "niveau", "Grand favori", `Victoire attendue : ${pa > ph ? a.name : h.name}`);
   else if (n >= 6 && Math.abs(pa - ph) <= .06) add(4, "niveau", "Pile ou face", "Impossibles à départager sur le papier");
   const ta = a.top, th = h.top;
   if (ta && th && ta.ppg >= 25 && th.ppg >= 25) add(8, "stars", "Duel de stars", `${ta.n} ${fr1(ta.ppg)} pts – ${th.n} ${fr1(th.ppg)} pts`);
@@ -397,7 +470,7 @@ function keyFacts(g) {
   else if (played(h.recHome) >= 5 && winpct(h.recHome) <= .25) add(4, "lieux", "Mal chez eux", `${h.name} : ${h.recHome} à domicile`);
   // infos de secours : il y a toujours quelque chose à dire
   const outs = t => (t.out || []).filter(o => /^out$/i.test(o.st)).length;
-  if (outs(a) + outs(h) >= 3) add(3, "infirmerie", "Infirmerie", `${outs(a)} absent${outs(a) > 1 ? "s" : ""} côté ${a.name} · ${outs(h)} côté ${h.name}`);
+  if (outs(a) + outs(h) >= 4) add(1.8, "infirmerie", "Infirmerie", `${outs(a)} absent${outs(a) > 1 ? "s" : ""} côté ${a.name} · ${outs(h)} côté ${h.name}`);
   if (ta && th) add(2.5, "stars", "Les meneurs", `${ta.n} ${fr1(ta.ppg)} · ${th.n} ${fr1(th.ppg)} pts`);
   if (a.record && h.record) add(2, "bilans", "Les bilans", `${a.name} ${a.record} · ${h.name} ${h.record}`);
   if (h.recHome && a.recRoad) add(1.5, "lieux", "Dom. / ext.", `${h.name} ${h.recHome} chez eux · ${a.name} ${a.recRoad} dehors`);
@@ -486,7 +559,7 @@ const vidovl = $("#vidovl"), vplayer = $("#vplayer");
 function findTopPlays(key) {
   if (!VIDS) return null;
   const md = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long", day: "numeric" }).format(keyDate(key)).toLowerCase();
-  return VIDS.find(v => v.c === "nba" && /top (5|10) plays of the night/.test(norm(v.t)) && norm(v.t).includes(md + ",")) || null;
+  return VIDS.find(v => v.c === "nba" && /top (\d+ )?plays of the night/.test(norm(v.t)) && norm(v.t).includes(md + ",")) || null;
 }
 function openNightPlus(key, solo) {
   if (solo === "top") { // la vraie vidéo du top de la nuit, en plein écran
@@ -577,7 +650,8 @@ function heatHTML(lvl) {
 }
 function recHTML(t, g) { // bilan : seulement avant le match ou une fois révélé (sinon il trahit le résultat)
   const show = g.state === "pre" || state.revealed.has(g.id) || settings.showAll;
-  return show && t.record ? `(${t.record})` : "";
+  const rec = g.state === "pre" ? sansCaches(t).record : t.record;
+  return show && rec ? `(${rec})` : "";
 }
 function heroHTML(g, lvl) {
   const a = g.teams.away, h = g.teams.home, pre = g.state === "pre";
@@ -734,7 +808,7 @@ function paintRev() {
   b.classList.toggle("done", on);
   b.disabled = !!settings.showAll;
   b.title = settings.showAll ? "Les scores sont toujours montrés (réglage « Toujours montrer les scores »)"
-    : on ? "Toucher pour tout recacher" : `Dévoile tous les résultats jusqu'à la nuit du ${nt} : scores, NBA Cup, classement`;
+    : on ? "Toucher pour tout recacher" : `Dévoile tous les résultats jusqu'à la nuit du ${nt} : scores, ${cupOn() ? "NBA Cup, " : ""}classement`;
   b.setAttribute("aria-label", b.title);
   // libellé parlant (28/11, Kiki) : long sur PC, court sur téléphone (.rl / .rs ; pas .lg = les logos)
   b.innerHTML = on ? `<span class="rl">✓ Résultats révélés</span><span class="rs">✓ Révélé</span>${settings.showAll ? "" : `<small class="rc">· recacher</small>`}`
@@ -743,7 +817,7 @@ function paintRev() {
 function toggleRevealAll() {
   if (settings.showAll) return;
   state.allOpen = !state.allOpen;
-  if (!state.allOpen) { state.revealed.clear(); state.essOpen = null; }
+  if (!state.allOpen) { KNOWN.clear(); state.revealed.clear(); state.essOpen = null; }
   paintRev();
   if (state.vue === "nuit") {
     if (!state.allOpen) { renderNight(true); return; }
@@ -752,8 +826,10 @@ function toggleRevealAll() {
     order = order.filter(g => g.id !== state.heroId).concat(order.filter(g => g.id === state.heroId));
     order.forEach((g, i) => setTimeout(() => reveal(g.id, false, true), RM ? 0 : i * 60));
     if (!order.length) revealEss();
+    if (state.games.some(g => g.state === "pre")) renderNight(true); // les bilans des matchs à venir se mettent à jour
   } else if (state.vue === "cup") renderCup();
   else if (state.vue === "classement") renderStandings();
+  else if (state.vue === "programme") renderProgramme();
 }
 
 /* ---------- le brief : la nuit, comme une retransmission ---------- */
@@ -815,7 +891,7 @@ function skyHTML(games, hero, scored) {
       ${started || nvid || jr || nplus ? `<div class="actions">
       ${nplus ? `<button class="btn amber" data-nuitplus="${state.night}" title="Le résumé de la nuit, avec la liste des matchs et les scores qui suivent la vidéo"><span class="pl">▶</span>Résumé de la nuit<span class="plus">+</span></button>`
         : nvid ? `<button class="btn amber" data-vplay="${nvid}" data-vlabel="Le résumé de la nuit NBA"><span class="pl">▶</span>Résumé de la nuit</button>` : ""}
-      ${jr ? `<button class="btn amber" data-vplay="${jr.id}" data-vlabel="NBA Extra · le journal du matin"><span class="pl">▶</span>NBA Extra</button>` : ""}
+      ${jr ? `<button class="btn amber" data-vplay="${jr.id}" data-vlabel="NBA Extra · le journal du matin" title="S'ouvre sur YouTube : le titre de l'émission donne souvent des résultats"><span class="pl">▶</span>NBA Extra</button>` : ""}
       </div>` : ""}
     </div>
   </section>`;
@@ -829,12 +905,13 @@ async function renderNight(soft) {
   try { [games] = await Promise.all([scoreboard(state.night), loadVideos()]); }
   catch (e) { if (tok === state.tok) main.innerHTML = `<p class="loadmsg">Impossible de joindre ESPN pour cette nuit. Réessaie dans un instant.</p>`; return; }
   if (tok !== state.tok) return;
+  state.isDef = state.night === defaultNight();
   state.games = games;
   state.lastLoad = Date.now();
   if (settings.showAll || state.allOpen) games.forEach(g => { if (g.state !== "pre") state.revealed.add(g.id); });
   if (games.some(g => g.state !== "pre")) markSeen(state.night);
   // pour les infos clés : « 2e soir », blessés (avant le match), photo d'avant-match (après)
-  await Promise.all([loadPrevNight(state.night), games.some(g => g.state === "pre") ? loadInjuries() : null,
+  await Promise.all([loadPrevNight(state.night), loadStars(), games.some(g => g.state === "pre") ? loadInjuries() : null,
     games.some(g => g.state === "pre") ? loadRanks() : null,
     games.some(g => g.state !== "pre") ? loadAvant(state.night) : null, games.some(g => g.state === "post") ? loadNuit(state.night) : null]);
   if (tok !== state.tok) return;
@@ -852,7 +929,7 @@ async function renderNight(soft) {
     .sort((x, y) => isFav(y) - isFav(x) || watchScore(y) - watchScore(x) || x.date - y.date);
   const nPost = games.filter(g => g.state === "post").length;
 
-  main.innerHTML = `${skyHTML(games, hero, scored)}
+  main.innerHTML = `${skyHTML(games, hero, scored)}<div id="livestrip"></div>
     ${!games.length ? `<p class="loadmsg">Pas de match cette nuit-là. Les joueurs dorment aussi. 🌙</p>` : ""}
     ${hero ? sect(hero.g.state === "pre" ? "L'affiche de la nuit" : "Le match de la nuit") + heroHTML(hero.g, hero.lvl) : ""}
     ${rest.length ? sect(hero ? "Les autres matchs" : "Les matchs de la nuit") + `
@@ -1066,11 +1143,10 @@ async function loadEss() {
   const mvp = all[0], t = team(mvp.tid);
   const mvpPlay = pi >= 0 && N ? `<button class="btn amber mvplay" data-nuitsolo="potn" data-night="${night}"><span class="pl">▶</span>Ses meilleures actions</button>` : "";
   // les plus belles actions : une rubrique à part, titre + bouton « ▶ Top 10 » (ou 5) (demande de Kiki 28/11)
-  const topV = findTopPlays(night), topN = topV ? (/top 10/i.test(topV.t) ? 10 : 5) : top && top.plays && top.plays.length;
+  const topV = findTopPlays(night), topN = topV ? +((/top (\d+)/i.exec(topV.t) || [])[1] || 0) : (top && top.plays && top.plays.length) || 0;
   // titre + bouton « ▶ Top 10 » (28/11). Visuel avec les joueurs seulement quand le téléphone saura les reconnaître À COUP SÛR
-  const nT = topN || 5;
-  const cta = topV || (top && N) ? sect(`Les ${nT} plus belles actions de la nuit`,
-    `<button class="btn amber" data-nuitsolo="top" data-night="${night}"><span class="pl">▶</span>Top ${nT}</button>`) : "";
+  const cta = topV || (top && N) ? sect(`Les ${topN ? topN + " " : ""}plus belles actions de la nuit`,
+    `<button class="btn amber" data-nuitsolo="top" data-night="${night}"><span class="pl">▶</span>${topN ? "Top " + topN : "Regarder"}</button>`) : "";
   const opp = mvp.g.teams.away.id === mvp.tid ? mvp.g.teams.home : mvp.g.teams.away;
   const face = (aid, lazy, cl) => /^\d+$/.test(aid) && !DEMO ? `<img${cl ? ` class="${cl}"` : ""} src="https://a.espncdn.com/i/headshots/nba/players/full/${aid}.png" alt=""${lazy ? ' loading="lazy"' : ""} onerror="this.remove()">` : "";
   const stat = (v, l) => `<div class="stat">${hr(`<span class="led off"><span class="v">?</span></span>`, `<span class="led"><span class="v" data-count="${v}">0</span></span>`)}<small>${l}</small></div>`;
@@ -1113,18 +1189,21 @@ async function loadEss() {
   if (open) revealEss();
 }
 
-/* la nuit prochaine, en un clin d'œil */
+/* la nuit prochaine, en un clin d'œil ; si elle a déjà commencé (matinées du dimanche, Noël), elle passe en haut : « En ce moment » */
 async function nextStrip() {
   const el = $("#nextstrip"); if (!el || state.night !== defaultNight()) return;
-  const next = addDays(state.night, 1);
-  let games;
-  try { [games] = await Promise.all([scoreboard(next), loadRanks()]); } catch (e) { return; }
-  const pre = games.filter(g => g.state === "pre");
-  if (!pre.length || state.night !== defaultNight() || !$("#nextstrip")) return;
+  let next, games;
+  try { next = await nextNight(); if (!next) return; games = await scoreboard(next); } catch (e) { return; }
+  if (state.night !== defaultNight() || state.vue !== "nuit" || !el.isConnected) return;
+  renderChips(); // la frise saute maintenant les nuits vides
+  const todo = games.filter(g => g.state !== "post"), live = games.some(g => g.state === "live");
+  if (!todo.length) return;
   // 28/11 (Kiki) : une rubrique comme les autres, le plus sobre possible : les affiches et l'heure, rien d'autre
-  const m = g => `<div class="nxm" title="${g.teams.away.name} – ${g.teams.home.name}">${logoHTML(g.teams.away)}<b>${g.teams.away.tri}</b><i>@</i><b>${g.teams.home.tri}</b>${logoHTML(g.teams.home)}<small>${hourLocal(g.date)}</small></div>`;
-  $("#nextstrip").innerHTML = sect("La nuit prochaine", `<button class="btn" data-night-go="${next}">Voir la nuit ›</button>`) +
-    `<div class="nxl">${[...pre].sort((x, y) => x.date - y.date).map(m).join("")}</div>`;
+  const m = g => `<div class="nxm" title="${g.teams.away.name} – ${g.teams.home.name}">${logoHTML(g.teams.away)}<b>${g.teams.away.tri}</b><i>@</i><b>${g.teams.home.tri}</b>${logoHTML(g.teams.home)}<small${g.state === "live" ? ` class="on"` : ""}>${g.state === "live" ? "● Direct" : hourLocal(g.date)}</small></div>`;
+  const title = live ? "En ce moment" : next === addDays(state.night, 1) ? "La nuit prochaine" : `Les prochains matchs <small>(${EURO ? "nuit du " + chipText(next).b.replace("→", "au") : chipText(next).b})</small>`;
+  const box = live ? $("#livestrip") : el;
+  box.innerHTML = sect(title, `<button class="btn" data-night-go="${next}">Voir la nuit ›</button>`) +
+    `<div class="nxl">${[...todo].sort((x, y) => x.date - y.date).map(m).join("")}</div>`;
 }
 
 function markSeen(key) { if (!seen.has(key)) { seen.add(key); store.set("vues", [...seen].slice(-90)); } }
@@ -1138,7 +1217,14 @@ function scheduleRefresh() {
   if (live || upcoming) state.timer = setTimeout(() => { if (!$("#ovl").classList.contains("open")) renderNight(true); else scheduleRefresh(); }, 60e3);
 }
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && state.vue === "nuit" && Date.now() - state.lastLoad > 3 * 60e3) renderNight(true);
+  if (document.hidden || state.vue !== "nuit" || Date.now() - state.lastLoad <= 3 * 60e3) return;
+  const busy = document.body.classList.contains("vidon") || $("#ovl").classList.contains("open");
+  if (!state.isDef || busy) { renderNight(true); return; }
+  resolveNight().then(() => { // onglet resté ouvert depuis la veille : on passe à la nouvelle dernière nuit
+    if (state.vue !== "nuit") return;
+    if (state.night === defaultNight()) { renderNight(true); return; }
+    state.night = defaultNight(); state.revealed.clear(); paintRev(); renderNight();
+  });
 });
 
 /* ---------- fiche du match ---------- */
@@ -1374,27 +1460,31 @@ function closeShots() { clearInterval(shotTimer); shotovl.classList.remove("open
 
 /* ---------- l'affiche : un vrai match à enjeu (choix de Kiki : équipes bien classées, superstars, séries, rivalités…) ---------- */
 let RANKS = null; // id -> { conf, rank, streak (+5 = 5 victoires de suite, -3 = 3 défaites), gp }
-async function loadRanks() {
-  if (RANKS) return RANKS;
+let RANKRAW = null, RANKT = 0;
+async function loadRanks() { // toujours sans les résultats encore cachés (loadHidden)
+  if (!RANKRAW || Date.now() - RANKT > 10 * 60e3) {
+    try { RANKRAW = DEMO ? await window.DEMO.standings() : await fetchJSON("https://site.api.espn.com/apis/v2/sports/basketball/nba/standings"); RANKT = Date.now(); }
+    catch (e) { /* sans classement : l'affiche se contente des bilans et des stars */ }
+  }
+  await loadHidden();
+  const data = RANKRAW || {};
   const m = new Map();
-  try {
-    const data = DEMO ? await window.DEMO.standings() : await fetchJSON("https://site.api.espn.com/apis/v2/sports/basketball/nba/standings");
-    for (const ch of data.children || []) {
-      const rows = ((ch.standings && ch.standings.entries) || []).map(en => {
-        const f = n => (en.stats || []).find(x => x.name === n || x.type === n);
-        const w = f("wins") ? +f("wins").value : 0, l = f("losses") ? +f("losses").value : 0;
-        const sv = f("streak"); let st = 0;
-        if (sv) { const mm = /^([WL])(\d+)/i.exec(sv.displayValue || ""); st = mm ? (mm[1].toUpperCase() === "W" ? +mm[2] : -mm[2]) : +sv.value || 0; }
-        return { id: +en.team.id, w, l, st };
-      }).sort((x, y) => (y.w / Math.max(1, y.w + y.l)) - (x.w / Math.max(1, x.w + x.l)) || y.w - x.w);
-      rows.forEach((r, i) => m.set(r.id, { conf: ch.name, rank: i + 1, streak: r.st, gp: r.w + r.l }));
-    }
-  } catch (e) { /* sans classement : l'affiche se contente des bilans et des stars */ }
+  for (const ch of data.children || []) {
+    const rows = ((ch.standings && ch.standings.entries) || []).map(en => {
+      const f = n => (en.stats || []).find(x => x.name === n || x.type === n);
+      const id = +en.team.id, L = HID.get(id) || [], nw = L.filter(r => r.w).length;
+      const w = (f("wins") ? +f("wins").value : 0) - nw, l = (f("losses") ? +f("losses").value : 0) - (L.length - nw);
+      const sv = f("streak"); let st = 0;
+      if (sv) { const mm = /^([WL])(\d+)/i.exec(sv.displayValue || ""); st = mm ? (mm[1].toUpperCase() === "W" ? +mm[2] : -mm[2]) : +sv.value || 0; }
+      return { id, w, l, st: serieAvant(st, id) };
+    }).sort((x, y) => (y.w / Math.max(1, y.w + y.l)) - (x.w / Math.max(1, x.w + x.l)) || y.w - x.w);
+    rows.forEach((r, i) => m.set(r.id, { conf: ch.name, rank: i + 1, streak: r.st, gp: r.w + r.l }));
+  }
   return (RANKS = m);
 }
 const RIVAL = new Set(["BOS-LAL", "LAC-LAL", "BOS-NYK", "GSW-LAL", "BOS-PHI", "CHI-DET", "MIA-NYK", "DAL-SAS", "CLE-GSW", "BKN-NYK", "DEN-LAL", "BOS-MIA", "LAL-PHX", "GSW-HOU", "LAL-SAS", "CHI-NYK", "PHI-NYK", "MEM-OKC"]);
 function afficheOf(g) { // { s: note, why: [raisons] } : une affiche = note ≥ 3,5 (et 2 par nuit au plus, voir markAffiches)
-  const A = g.teams.away, H = g.teams.home, R = RANKS || new Map();
+  const A = sansCaches(g.teams.away), H = sansCaches(g.teams.home), R = RANKS || new Map();
   const ra = R.get(A.id), rh = R.get(H.id);
   const gp = Math.min(ra ? ra.gp : 0, rh ? rh.gp : 0), sure = Math.min(1, gp / 10); // début de saison : on se méfie des bilans
   let s = 0; const why = [];
@@ -1439,6 +1529,7 @@ async function renderProgramme() {
   setURL();
   const head = `<div class="sect top"><h2>Les prochaines nuits <small>(${tzName()})</small></h2></div>`;
   main.innerHTML = head + `<div class="skel"><div class="ph" style="height:120px"></div><div class="ph" style="height:120px"></div></div>`;
+  await resolveNight();
   const tonight = nyKey(new Date()) > defaultNight() ? nyKey(new Date()) : defaultNight(); // la prochaine nuit à jouer
   const keys = [...Array(7)].map((_, i) => addDays(tonight, i));
   let nights;
@@ -1466,7 +1557,7 @@ async function renderProgramme() {
           if (fav) hasFav = true; if (hype) hasHype = true;
           // une seule ligne par match : logo + sigle, @ au centre (le nom complet au survol)
           return `<div class="tvg ${fav ? "fav" : ""} ${hype ? "hype" : ""}" style="animation-delay:${Math.min(n++ * 30, 600)}ms"
-              title="${a.name} @ ${h.name}${a.record ? ` (${a.record} · ${h.record})` : ""}${fav ? " · mon équipe" : ""}${hype ? ` · l'affiche${why.length ? " : " + why.join(", ") : ""}` : ""}">
+              title="${a.name} @ ${h.name}${a.record ? ` (${sansCaches(a).record} · ${sansCaches(h).record})` : ""}${fav ? " · mon équipe" : ""}${hype ? ` · l'affiche${why.length ? " : " + why.join(", ") : ""}` : ""}">
             <span class="tvt a">${logoHTML(a)}<b>${a.tri}</b></span><span class="tvat">@</span><span class="tvt h"><b>${h.tri}</b>${logoHTML(h)}</span>
             ${hype ? `<i class="tvmk">◆</i>` : fav ? `<i class="tvmk">★</i>` : ""}</div>`;
         }).join("")}</div></div>`).join("");
@@ -1490,23 +1581,10 @@ async function renderStandings() {
       : await fetchJSON("https://site.api.espn.com/apis/v2/sports/basketball/nba/standings");
   } catch (e) { if (tok === state.tok) main.innerHTML = `<p class="loadmsg">Impossible de charger le classement.</p>`; return; }
 
-  // la coupure : on retire les résultats de la dernière nuit jouée
-  let adj = new Map(), cutPossible = false;
-  try {
-    const lg = await scoreboard(defaultNight());
-    for (const g of lg) if (g.state === "post") {
-      cutPossible = true;
-      const wside = g.teams.away.score > g.teams.home.score ? "away" : "home";
-      const wId = g.teams[wside].id, lId = g.teams[wside === "away" ? "home" : "away"].id;
-      const aw = adj.get(wId) || { w: 0, l: 0 }; aw.w++; adj.set(wId, aw);
-      const al = adj.get(lId) || { w: 0, l: 0 }; al.l++; adj.set(lId, al);
-    }
-  } catch (e) { /* pas grave : pas de coupure possible */ }
+  // la coupure sans spoil : le classement suit la révélation (28/11, Kiki), les résultats encore cachés n'y sont pas (loadHidden)
+  await resolveNight(); await loadHidden();
   if (tok !== state.tok) return;
-  // plus d'interrupteur (28/11, Kiki : « moche, pas très utile ») : le classement suit la révélation. La dernière nuit compte
-  // dès qu'elle a été révélée (bouton « Révéler la nuit ») ou avec « toujours montrer » ; sinon il s'arrête juste avant.
-  let lastGames = []; try { lastGames = (await scoreboard(defaultNight())).filter(g => g.state === "post"); } catch (e) { /* déjà vu plus haut */ }
-  const cut = cutPossible && !settings.showAll && !state.allOpen && !lastGames.every(g => state.revealed.has(g.id));
+  const cut = HID.size > 0;
   const confs = [];
   for (const ch of data.children || []) {
     const rows = [];
@@ -1514,9 +1592,8 @@ async function renderStandings() {
       const find = n => (en.stats || []).find(x => x.name === n || x.type === n);
       const sv = n => { const s = find(n); return s && s.value !== undefined ? +s.value : null; };
       let w = sv("wins") ?? 0, l = sv("losses") ?? 0;
-      const st = find("streak");
-      if (cut && adj.has(+en.team.id)) { w -= adj.get(+en.team.id).w; l -= adj.get(+en.team.id).l; }
-      rows.push({ id: +en.team.id, w: Math.max(0, w), l: Math.max(0, l), streak: st ? (st.displayValue || "") : "" });
+      for (const x of HID.get(+en.team.id) || []) { if (x.w) w--; else l--; }
+      rows.push({ id: +en.team.id, w: Math.max(0, w), l: Math.max(0, l) });
     }
     rows.sort((a, b) => (b.w / Math.max(1, b.w + b.l)) - (a.w / Math.max(1, a.w + a.l)) || b.w - a.w);
     confs.push({ name: /east/i.test(ch.name) ? "Conférence Est" : /west/i.test(ch.name) ? "Conférence Ouest" : ch.name, rows, west: /west/i.test(ch.name) });
@@ -1541,7 +1618,7 @@ async function renderStandings() {
   const d1 = keyDate(defaultNight()), d2 = keyDate(addDays(defaultNight(), 1));
   const nuitTxt = EURO ? `${d1.getUTCDate()} → ${d2.getUTCDate()}` : FR({ day: "numeric", month: "short" }).format(d1);
   main.innerHTML = `<div class="standwrap">${confs.map(confHTML).join("")}</div>
-    ${cut ? `<p class="standnote">Sans les résultats de la nuit du ${nuitTxt} : « Révéler tous les résultats », en haut, les ajoute.</p>` : ""}`;
+    ${cut ? `<p class="standnote">Sans les résultats encore cachés de la nuit du ${nuitTxt} : « Révéler tous les résultats », en haut, les ajoute.</p>` : ""}`;
 
 }
 
@@ -1711,7 +1788,7 @@ function renderChips() {
   if (!el) return;
   const tonight = defaultNight();
   // seulement 3 nuits : celle d'avant, celle affichée, celle d'après ; le calendrier pour aller plus loin
-  const keys = [addDays(state.night, -1), state.night, addDays(state.night, 1)];
+  const keys = [stepNight(state.night, -1), state.night, stepNight(state.night, 1)];
   const live = state.games.some(g => g.state === "live");
   const cal = `<div class="chip calchip" id="calbtn" role="button" tabindex="0" title="Choisir une autre nuit"><small>Autre nuit</small><b><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="1"/><path d="M3 10h18M8 3v4M16 3v4"/></svg></b><input type="date" id="dpick" tabindex="-1" aria-label="Autre nuit" value="${state.night.slice(0, 4)}-${state.night.slice(4, 6)}-${state.night.slice(6, 8)}"></div>`;
   el.innerHTML = cal + keys.map(k => {
@@ -1722,7 +1799,7 @@ function renderChips() {
     // comme les autres (« Nuit dernière » prêtait à confusion avec « Cette nuit »)
     // la suivante : « La nuit à venir » (21/11 : « Demain » tombait sur l'après-demain une fois la nuit jouée)
     const today = k === nyKey(new Date());
-    const lab = k === tonight ? (EURO ? "Cette nuit" : today ? "Ce soir" : "Hier soir") : k === addDays(tonight, 1) ? (EURO ? "La nuit à venir" : today ? "Ce soir" : "Demain") : c.s;
+    const lab = k === tonight ? (EURO ? "Cette nuit" : today ? "Ce soir" : "Hier soir") : k === stepNight(tonight, 1) ? (EURO ? "La nuit à venir" : today ? "Ce soir" : "Demain") : c.s;
     // le contexte (« Retour sur la nuit »…) seulement quand l'étiquette ne dit pas déjà « Cette nuit » ou « La nuit à venir »
     const ctxOn = cur && lab === c.s && el.dataset.ctx;
     return `<button class="chip ${cur ? "on" : ""}" data-night="${k}">${ctxOn ? `<em>${el.dataset.ctx}</em>` : ""}<small>${lab}</small><b>${c.b}</b>${dot}</button>`;
@@ -1821,7 +1898,7 @@ function welcome() {
   const w = $("#welcome");
   w.hidden = false;
   w.innerHTML = `<div class="welcome"><p><b>Nouveau sur Nocturne ?</b> Aucun score ne s'allume tant que <b>tu</b> ne le demandes pas :
-    touche un afficheur pour un seul match, ou <b>« Révéler tous les résultats »</b>, en haut, pour tout dévoiler d'un coup (scores, NBA Cup, classement).</p>
+    touche un afficheur pour un seul match, ou <b>« Révéler tous les résultats »</b>, en haut, pour tout dévoiler d'un coup (scores, ${cupOn() ? "NBA Cup, " : ""}classement).</p>
     <button class="btn prime" id="hellok">Compris</button></div>`;
   $("#hellok").addEventListener("click", () => { store.set("hello", true); w.hidden = true; });
 }
@@ -1920,16 +1997,18 @@ function renderAdmin() {
 (function init() {
   if (DEMO) $("#demopill").hidden = false;
   const nuit = QS.get("nuit");
-  state.night = nuit && /^\d{4}-\d{2}-\d{2}$/.test(nuit) ? nuit.replaceAll("-", "") : defaultNight();
+  state.night = nuit && /^\d{4}-\d{2}-\d{2}$/.test(nuit) ? nuit.replaceAll("-", "") : null;
   welcome();
   loadVideos(); // en avance, pour que le premier clic « Résumé » soit instantané
   if (QS.has("admin")) { // page admin verrouillée : ?admin=<code secret> (seule son empreinte est dans le code) ; ensuite l'appareil est reconnu
-    isAdmin().then(ok => { if (ok) renderAdmin(); else { history.replaceState(null, "", location.pathname); startSite(); } });
+    isAdmin().then(ok => { if (ok) { state.night = state.night || defaultNight(); renderAdmin(); } else { history.replaceState(null, "", location.pathname); startSite(); } });
     return;
   }
   startSite();
 })();
-function startSite() {
+async function startSite() {
+  await resolveNight();
+  if (!state.night) state.night = defaultNight();
   trackVisitor();
   const vue = QS.get("vue");
   if (cupOn()) $$(".tab.cuptab").forEach(t => { t.hidden = false; });
